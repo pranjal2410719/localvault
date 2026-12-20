@@ -379,6 +379,80 @@ class LocalVaultApp(Adw.Application):
         pk_box.append(pk_sw)
         self.view_stack.add_titled_with_icon(pk_box, "passkeys", "Passkeys", "security-high-symbolic")
 
+        # Backup Codes tab (stored encrypted via vaultd using sentinel URL)
+        self.BACKUP_CODES_URL = "localvault://backup-codes"
+        self.bc_current_id = ""
+        bc_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        bc_paned.set_position(280)
+        bc_paned.set_vexpand(True)
+
+        bc_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        bc_left.set_margin_top(8)
+        bc_left.set_margin_bottom(8)
+        bc_left.set_margin_start(8)
+        bc_left.set_margin_end(4)
+
+        bc_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.bc_search = Gtk.SearchEntry(placeholder_text="Search platform or account...")
+        self.bc_search.set_hexpand(True)
+        self.bc_search.connect("search-changed", lambda *_: self.load_backup_codes())
+        bc_new_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Backup Codes")
+        bc_new_btn.connect("clicked", lambda *_: self.new_backup_entry())
+        bc_top.append(self.bc_search)
+        bc_top.append(bc_new_btn)
+        bc_left.append(bc_top)
+
+        self.bc_listbox = Gtk.ListBox()
+        self.bc_listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.bc_listbox.connect("row-selected", self.on_bc_row_selected)
+        bc_sw = Gtk.ScrolledWindow(vexpand=True, child=self.bc_listbox)
+        bc_left.append(bc_sw)
+        bc_paned.set_start_child(bc_left)
+
+        bc_right_sw = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        bc_form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        bc_form.set_margin_top(16)
+        bc_form.set_margin_bottom(16)
+        bc_form.set_margin_start(16)
+        bc_form.set_margin_end(16)
+
+        self.bc_platform = Gtk.Entry(placeholder_text="e.g. GitHub, Google, AWS")
+        self.bc_account = Gtk.Entry(placeholder_text="e.g. user@example.com")
+        self.bc_codes = Gtk.TextView()
+        self.bc_codes.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.bc_codes.set_monospace(True)
+        bc_codes_frame = Gtk.Frame(child=self.bc_codes)
+        bc_codes_frame.set_size_request(-1, 200)
+        bc_codes_frame.set_vexpand(True)
+
+        bc_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bc_save_btn = Gtk.Button(label="Save")
+        bc_save_btn.add_css_class("suggested-action")
+        bc_save_btn.connect("clicked", self.on_save_backup_entry)
+        bc_copy_btn = Gtk.Button(label="Copy All")
+        bc_copy_btn.connect("clicked", self.on_copy_backup_codes)
+        bc_del_btn = Gtk.Button(label="Delete")
+        bc_del_btn.add_css_class("destructive-action")
+        bc_del_btn.connect("clicked", self.on_delete_backup_entry)
+        bc_actions.append(bc_save_btn)
+        bc_actions.append(bc_copy_btn)
+        bc_actions.append(bc_del_btn)
+
+        for label_text, widget in [
+            ("Platform", self.bc_platform),
+            ("Account / Username", self.bc_account),
+            ("Backup Codes (one per line)", bc_codes_frame),
+        ]:
+            lbl = Gtk.Label(label=label_text, xalign=0)
+            lbl.add_css_class("dim-label")
+            bc_form.append(lbl)
+            bc_form.append(widget)
+        bc_form.append(bc_actions)
+
+        bc_right_sw.set_child(bc_form)
+        bc_paned.set_end_child(bc_right_sw)
+        self.view_stack.add_titled_with_icon(bc_paned, "backup_codes", "Backup Codes", "emblem-documents-symbolic")
+
         outer.append(self.view_stack)
         self.stack.add_named(outer, "vault")
         self.win.connect("notify::is-active", self._on_window_active)
@@ -419,6 +493,7 @@ class LocalVaultApp(Adw.Application):
     def refresh_vault_views(self):
         self.load_items()
         self.load_passkeys()
+        self.load_backup_codes()
 
     def on_init_vault(self, *_):
         p1, p2 = self.setup_pw1.get_text(), self.setup_pw2.get_text()
@@ -453,7 +528,8 @@ class LocalVaultApp(Adw.Application):
     def load_items(self):
         try:
             q = self.search_entry.get_text()
-            self.items = self.client.call("list_items", query=q).get("items") or []
+            all_items = self.client.call("list_items", query=q).get("items") or []
+            self.items = [it for it in all_items if it.get("url") != self.BACKUP_CODES_URL]
         except Exception:
             self.refresh_state()
             return
@@ -484,6 +560,92 @@ class LocalVaultApp(Adw.Application):
             vb.append(u)
             row.set_child(vb)
             self.listbox.append(row)
+
+    def load_backup_codes(self):
+        try:
+            q = self.bc_search.get_text()
+            all_items = self.client.call("list_items", query=q).get("items") or []
+            bc_items = [it for it in all_items if it.get("url") == self.BACKUP_CODES_URL]
+        except Exception:
+            self.refresh_state()
+            return
+
+        while (row := self.bc_listbox.get_row_at_index(0)) is not None:
+            self.bc_listbox.remove(row)
+
+        for it in bc_items:
+            row = Gtk.ListBoxRow()
+            row.item_data = it
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vb.set_margin_top(6)
+            vb.set_margin_bottom(6)
+            vb.set_margin_start(8)
+            vb.set_margin_end(8)
+            t = Gtk.Label(label=it.get("title", ""), xalign=0)
+            t.add_css_class("heading")
+            u = Gtk.Label(label=it.get("username", ""), xalign=0)
+            u.add_css_class("dim-label")
+            u.set_ellipsize(3)
+            vb.append(t)
+            vb.append(u)
+            row.set_child(vb)
+            self.bc_listbox.append(row)
+
+    def on_bc_row_selected(self, _, row):
+        if row is None:
+            return
+        it = row.item_data
+        self.bc_current_id = it.get("id", "")
+        self.bc_platform.set_text(it.get("title", ""))
+        self.bc_account.set_text(it.get("username", ""))
+        self.bc_codes.get_buffer().set_text(it.get("notes", ""))
+
+    def new_backup_entry(self):
+        self.bc_current_id = ""
+        self.bc_platform.set_text("")
+        self.bc_account.set_text("")
+        self.bc_codes.get_buffer().set_text("")
+        self.bc_listbox.unselect_all()
+
+    def on_save_backup_entry(self, *_):
+        platform = self.bc_platform.get_text().strip()
+        if not platform:
+            self.set_toast("Platform name is required")
+            return
+        buf = self.bc_codes.get_buffer()
+        codes = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        item = {
+            "id": self.bc_current_id,
+            "title": platform,
+            "username": self.bc_account.get_text().strip(),
+            "password": "",
+            "url": self.BACKUP_CODES_URL,
+            "totp_secret": "",
+            "notes": codes,
+        }
+        try:
+            saved = self.client.call("upsert_item", item=item)["item"]
+            self.bc_current_id = saved.get("id", "")
+            self.set_toast("Backup codes saved")
+            self.load_backup_codes()
+        except Exception as exc:
+            self.set_toast(f"Save failed: {exc}")
+
+    def on_copy_backup_codes(self, *_):
+        buf = self.bc_codes.get_buffer()
+        codes = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        self.clipboard.copy(codes, "Backup codes")
+
+    def on_delete_backup_entry(self, *_):
+        if not self.bc_current_id:
+            return
+        try:
+            self.client.call("delete_item", id=self.bc_current_id)
+            self.set_toast("Backup codes deleted")
+            self.new_backup_entry()
+            self.load_backup_codes()
+        except Exception as exc:
+            self.set_toast(f"Delete failed: {exc}")
 
     def load_passkeys(self):
         while (r := self.pk_listbox.get_row_at_index(0)) is not None:
