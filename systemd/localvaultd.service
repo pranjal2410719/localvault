@@ -1,0 +1,16 @@
+[Unit]
+Description=LocalVault Password & FIDO2 Passkey Daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/vaultd
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+LimitCORE=0
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>LocalVault</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; padding: 12px; width: 340px; background: #1e1e2e; color: #cdd6f4; font-size: 13px; }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    .brand { font-weight: 700; font-size: 15px; color: #89b4fa; }
+    .hdr-actions { display: flex; gap: 6px; }
+    button {
+      padding: 5px 10px; border-radius: 6px; border: none; cursor: pointer;
+      font-size: 12px; font-weight: 600; background: #313244; color: #cdd6f4;
+    }
+    button:hover { background: #45475a; }
+    button.primary { background: #1e66f5; color: #fff; }
+    button.primary:hover { background: #1754cc; }
+    input {
+      width: 100%; padding: 7px 9px; border-radius: 6px; border: 1px solid #45475a;
+      background: #11111b; color: #cdd6f4; font-size: 13px; margin-bottom: 8px; outline: none;
+    }
+    input:focus { border-color: #89b4fa; }
+    .card {
+      background: #181825; border: 1px solid #313244; border-radius: 8px;
+      padding: 9px 10px; margin-bottom: 8px;
+    }
+    .title { font-weight: 600; font-size: 13px; }
+    .sub { font-size: 12px; color: #a6adc8; margin-top: 2px; word-break: break-all; }
+    .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+    .muted { color: #a6adc8; font-size: 12px; padding: 6px 0; }
+    .err { color: #f38ba8; font-size: 12px; margin-bottom: 8px; }
+    .sec-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: #a6adc8; margin: 10px 0 6px; }
+    .toast { font-size: 12px; color: #a6e3a1; min-height: 16px; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <span class="brand">LocalVault</span>
+    <div class="hdr-actions">
+      <button id="open-ui">Open App</button>
+      <button id="lock-btn" style="display:none">Lock</button>
+    </div>
+  </div>
+  <div id="err" class="err" style="display:none"></div>
+  <div id="content">Loading...</div>
+  <div id="toast" class="toast"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

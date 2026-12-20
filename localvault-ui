@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+
+
+def default_socket_path():
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/localvault-{os.getuid()}"
+    return os.path.join(rt, "localvault", "vaultd.sock")
+
+
+class VaultClient:
+    def __init__(self, sock_path=None):
+        self.sock_path = sock_path or default_socket_path()
+
+    def call(self, op, **kwargs):
+        req = {"op": op, **kwargs}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(15.0)
+            s.connect(self.sock_path)
+            s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        if not buf:
+            raise RuntimeError("Empty response from vaultd")
+        resp = json.loads(buf.decode("utf-8"))
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "Unknown error")
+        return resp
+
+
+class ClipboardManager:
+    def __init__(self, on_status=None):
+        self._last_secret = None
+        self._timer_id = None
+        self._on_status = on_status
+
+    def copy(self, text, label="Secret"):
+        if not text:
+            return
+        subprocess.run(["wl-copy"], input=text.encode("utf-8"), check=False)
+        self._last_secret = text
+        if self._timer_id is not None:
+            GLib.source_remove(self._timer_id)
+        self._timer_id = GLib.timeout_add_seconds(20, self._clear_if_unchanged)
+        if self._on_status:
+            self._on_status(f"{label} copied (auto-clears in 20s)")
+
+    def _clear_if_unchanged(self):
+        self._timer_id = None
+        if self._last_secret is None:
+            return False
+        try:
+            res = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                capture_output=True,
+                timeout=2,
+            )
+            if res.returncode == 0 and res.stdout.decode("utf-8", errors="ignore") == self._last_secret:
+                subprocess.run(["wl-copy", "--clear"], check=False)
+                if self._on_status:
+                    self._on_status("Clipboard cleared")
+        except Exception:
+            pass
+        self._last_secret = None
+        return False
+
+
+class UVPromptApp(Adw.Application):
+    def __init__(self, client, action, rp_id, user_name):
+        super().__init__(application_id="io.github.localvault.UVPrompt", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.client = client
+        self.action = action
+        self.rp_id = rp_id
+        self.user_name = user_name
+        self.approved = False
+
+    def do_activate(self):
+        win = Adw.ApplicationWindow(application=self)
+        win.set_title("LocalVault Passkey Request")
+        win.set_default_size(400, 260)
+        win.set_resizable(False)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(20)
+        box.set_margin_bottom(20)
+        box.set_margin_start(20)
+        box.set_margin_end(20)
+
+        action_map = {
+            "register": "Create New Passkey",
+            "login": "Sign In with Passkey",
+            "selection": "Confirm Presence",
+        }
+        title = Gtk.Label(label=action_map.get(self.action, "Passkey Request"))
+        title.add_css_class("title-2")
+        box.append(title)
+
+        details = Gtk.Label(label=f"Site: {self.rp_id}\nAccount: {self.user_name or '(default)'}")
+        details.set_justify(Gtk.Justification.CENTER)
+        box.append(details)
+
+        status = self.client.call("status")["status"]
+        pw_entry = None
+        err_lbl = Gtk.Label(label="")
+        err_lbl.add_css_class("error")
+        err_lbl.set_visible(False)
+
+        if not status.get("initialized"):
+            err_lbl.set_text("Vault is not initialized. Open LocalVault to set a master password.")
+            err_lbl.set_visible(True)
+        elif not status.get("unlocked"):
+            pw_entry = Gtk.PasswordEntry(
+                placeholder_text="Enter master password to unlock & approve",
+                show_peek_icon=True,
+            )
+            box.append(pw_entry)
+
+        box.append(err_lbl)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        btn_box.set_halign(Gtk.Align.END)
+
+        deny_btn = Gtk.Button(label="Deny")
+        deny_btn.connect("clicked", lambda *_: win.close())
+        btn_box.append(deny_btn)
+
+        approve_btn = Gtk.Button(label="Approve")
+        approve_btn.add_css_class("suggested-action")
+        if not status.get("initialized"):
+            approve_btn.set_sensitive(False)
+
+        def on_approve(*_):
+            if pw_entry is not None:
+                try:
+                    self.client.call("unlock", password=pw_entry.get_text())
+                except Exception as exc:
+                    err_lbl.set_text(str(exc))
+                    err_lbl.set_visible(True)
+                    return
+            self.approved = True
+            win.close()
+
+        approve_btn.connect("clicked", on_approve)
+        if pw_entry is not None:
+            pw_entry.connect("activate", on_approve)
+        btn_box.append(approve_btn)
+        box.append(btn_box)
+
+        win.set_content(box)
+        win.present()
+
+
+class LocalVaultApp(Adw.Application):
+    def __init__(self, client):
+        super().__init__(application_id="io.github.localvault.UI")
+        self.client = client
+        self.clip = ClipboardManager(on_status=self.set_toast)
+        self.items = []
+        self.current_id = None
+        self.totp_timer = None
+
+    def set_toast(self, msg):
+        if hasattr(self, "toast_overlay"):
+            self.toast_overlay.add_toast(Adw.Toast.new(msg))
+
+    def do_activate(self):
+        self.win = Adw.ApplicationWindow(application=self)
+        self.win.set_title("LocalVault")
+        self.win.set_default_size(920, 620)
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.toast_overlay.set_child(self.stack)
+        self.win.set_content(self.toast_overlay)
+
+        self._build_error_page()
+        self._build_setup_page()
+        self._build_unlock_page()
+        self._build_vault_page()
+
+        self.refresh_state()
+        self.win.present()
+
+    def _build_error_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_halign(Gtk.Align.CENTER)
+        self.err_page_lbl = Gtk.Label(label="Cannot connect to vaultd")
+        self.err_page_lbl.add_css_class("title-3")
+        btn = Gtk.Button(label="Retry")
+        btn.add_css_class("suggested-action")
+        btn.connect("clicked", lambda *_: self.refresh_state())
+        box.append(self.err_page_lbl)
+        box.append(btn)
+        self.stack.add_named(box, "error")
+
+    def _build_setup_page(self):
+        clamp = Adw.Clamp(maximum_size=380)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_valign(Gtk.Align.CENTER)
+        title = Gtk.Label(label="Create LocalVault")
+        title.add_css_class("title-1")
+        self.setup_pw1 = Gtk.PasswordEntry(placeholder_text="Master password", show_peek_icon=True)
+        self.setup_pw2 = Gtk.PasswordEntry(placeholder_text="Confirm master password", show_peek_icon=True)
+        self.setup_err = Gtk.Label(visible=False)
+        self.setup_err.add_css_class("error")
+        btn = Gtk.Button(label="Initialize Vault")
+        btn.add_css_class("suggested-action")
+        btn.connect("clicked", self.on_init_vault)
+        self.setup_pw2.connect("activate", self.on_init_vault)
+        for w in (title, self.setup_pw1, self.setup_pw2, self.setup_err, btn):
+            box.append(w)
+        clamp.set_child(box)
+        self.stack.add_named(clamp, "setup")
+
+    def _build_unlock_page(self):
+        clamp = Adw.Clamp(maximum_size=380)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_valign(Gtk.Align.CENTER)
+        title = Gtk.Label(label="LocalVault Locked")
+        title.add_css_class("title-1")
+        self.unlock_reason = Gtk.Label(visible=False)
+        self.unlock_reason.add_css_class("dim-label")
+        self.unlock_pw = Gtk.PasswordEntry(placeholder_text="Master password", show_peek_icon=True)
+        self.unlock_err = Gtk.Label(visible=False)
+        self.unlock_err.add_css_class("error")
+        btn = Gtk.Button(label="Unlock")
+        btn.add_css_class("suggested-action")
+        btn.connect("clicked", self.on_unlock)
+        self.unlock_pw.connect("activate", self.on_unlock)
+        for w in (title, self.unlock_reason, self.unlock_pw, self.unlock_err, btn):
+            box.append(w)
+        clamp.set_child(box)
+        self.stack.add_named(clamp, "unlock")
+
+    def _build_vault_page(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        hb = Adw.HeaderBar()
+        add_btn = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Entry")
+        add_btn.connect("clicked", lambda *_: (self.view_stack.set_visible_child_name("passwords"), self.new_entry()))
+        hb.pack_start(add_btn)
+
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Refresh")
+        refresh_btn.connect("clicked", lambda *_: self.refresh_vault_views())
+        hb.pack_start(refresh_btn)
+
+        self.view_stack = Adw.ViewStack()
+        switcher = Adw.ViewSwitcher(stack=self.view_stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+        hb.set_title_widget(switcher)
+
+        lock_btn = Gtk.Button(icon_name="system-lock-screen-symbolic", tooltip_text="Lock Vault")
+        lock_btn.connect("clicked", self.on_lock)
+        hb.pack_end(lock_btn)
+
+        self.fido_badge = Gtk.Label()
+        self.fido_badge.add_css_class("dim-label")
+        hb.pack_end(self.fido_badge)
+        outer.append(hb)
+
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_vexpand(True)
+        paned.set_position(300)
+
+        # Left list
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        left.set_margin_top(8)
+        left.set_margin_bottom(8)
+        left.set_margin_start(8)
+        left.set_margin_end(8)
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Search vault...")
+        self.search_entry.connect("search-changed", lambda *_: self.load_items())
+        left.append(self.search_entry)
+
+        sw = Gtk.ScrolledWindow(vexpand=True)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-selected", self.on_row_selected)
+        sw.set_child(self.listbox)
+        left.append(sw)
+        paned.set_start_child(left)
+
+        # Right editor
+        right_sw = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        form.set_margin_top(16)
+        form.set_margin_bottom(16)
+        form.set_margin_start(16)
+        form.set_margin_end(16)
+
+        self.ed_title = Gtk.Entry(placeholder_text="Title (e.g. GitHub)")
+        self.ed_user = Gtk.Entry(placeholder_text="Username or Email")
+        self.ed_pw = Gtk.PasswordEntry(placeholder_text="Password", show_peek_icon=True)
+        self.ed_pw.set_hexpand(True)
+
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pw_row.append(self.ed_pw)
+        gen_btn = Gtk.Button(label="Generate")
+        gen_btn.connect("clicked", self.on_generate_pw)
+        copy_pw_btn = Gtk.Button(label="Copy")
+        copy_pw_btn.connect("clicked", lambda *_: self.clip.copy(self.ed_pw.get_text(), "Password"))
+        type_btn = Gtk.Button(label="Auto-Type", tooltip_text="Type via ydotool")
+        type_btn.connect("clicked", self.on_autotype)
+        for b in (gen_btn, copy_pw_btn, type_btn):
+            pw_row.append(b)
+
+        self.ed_url = Gtk.Entry(placeholder_text="URL (https://...)")
+        self.ed_totp = Gtk.Entry(placeholder_text="TOTP Base32 Secret (optional)")
+
+        totp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.totp_lbl = Gtk.Label(label="TOTP: —")
+        self.totp_lbl.add_css_class("title-3")
+        copy_totp_btn = Gtk.Button(label="Copy Code")
+        copy_totp_btn.connect("clicked", self.on_copy_totp)
+        totp_row.append(self.totp_lbl)
+        totp_row.append(copy_totp_btn)
+
+        self.ed_notes = Gtk.TextView()
+        self.ed_notes.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        notes_frame = Gtk.Frame(child=self.ed_notes)
+        notes_frame.set_size_request(-1, 100)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        save_btn = Gtk.Button(label="Save Entry")
+        save_btn.add_css_class("suggested-action")
+        save_btn.connect("clicked", self.on_save_entry)
+        del_btn = Gtk.Button(label="Delete")
+        del_btn.add_css_class("destructive-action")
+        del_btn.connect("clicked", self.on_delete_entry)
+        actions.append(save_btn)
+        actions.append(del_btn)
+
+        for label_text, widget in [
+            ("Title", self.ed_title),
+            ("Username", self.ed_user),
+            ("Password", pw_row),
+            ("URL", self.ed_url),
+            ("TOTP Secret", self.ed_totp),
+            ("Live TOTP", totp_row),
+            ("Notes", notes_frame),
+        ]:
+            lbl = Gtk.Label(label=label_text, xalign=0)
+            lbl.add_css_class("dim-label")
+            form.append(lbl)
+            form.append(widget)
+        form.append(actions)
+
+        right_sw.set_child(form)
+        paned.set_end_child(right_sw)
+        self.view_stack.add_titled_with_icon(paned, "passwords", "Passwords", "dialog-password-symbolic")
+
+        # Passkeys tab
+        pk_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pk_box.set_margin_top(12)
+        pk_box.set_margin_bottom(12)
+        pk_box.set_margin_start(16)
+        pk_box.set_margin_end(16)
+        self.pk_empty_lbl = Gtk.Label(label="No passkeys saved yet.")
+        self.pk_empty_lbl.add_css_class("dim-label")
+        self.pk_empty_lbl.set_visible(False)
+        pk_box.append(self.pk_empty_lbl)
+        self.pk_listbox = Gtk.ListBox()
+        self.pk_listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.pk_listbox.add_css_class("boxed-list")
+        pk_sw = Gtk.ScrolledWindow(vexpand=True, child=self.pk_listbox)
+        pk_box.append(pk_sw)
+        self.view_stack.add_titled_with_icon(pk_box, "passkeys", "Passkeys", "security-high-symbolic")
+
+        outer.append(self.view_stack)
+        self.stack.add_named(outer, "vault")
+        self.win.connect("notify::is-active", self._on_window_active)
+
+    def refresh_state(self):
+        try:
+            st = self.client.call("status")["status"]
+        except Exception as exc:
+            self.err_page_lbl.set_text(f"Cannot connect to vaultd: {exc}")
+            self.stack.set_visible_child_name("error")
+            return
+
+        if not st.get("initialized"):
+            self.stack.set_visible_child_name("setup")
+        elif not st.get("unlocked"):
+            reason = st.get("locked_reason")
+            if reason:
+                self.unlock_reason.set_text(f"Locked ({reason})")
+                self.unlock_reason.set_visible(True)
+            else:
+                self.unlock_reason.set_visible(False)
+            self.unlock_pw.set_text("")
+            self.unlock_err.set_visible(False)
+            self.stack.set_visible_child_name("unlock")
+        else:
+            fido_active = bool(st.get("fido_active"))
+            self.fido_badge.set_text("FIDO2 ON" if fido_active else "FIDO2 OFF")
+            self.fido_badge.set_tooltip_text("FIDO2 virtual security key active" if fido_active else (st.get("fido_error") or "FIDO2 inactive"))
+            self.stack.set_visible_child_name("vault")
+            self.refresh_vault_views()
+            if self.totp_timer is None:
+                self.totp_timer = GLib.timeout_add_seconds(1, self.update_totp_tick)
+
+    def _on_window_active(self, win, _pspec):
+        if win.is_active() and self.stack.get_visible_child_name() == "vault":
+            self.refresh_vault_views()
+
+    def refresh_vault_views(self):
+        self.load_items()
+        self.load_passkeys()
+
+    def on_init_vault(self, *_):
+        p1, p2 = self.setup_pw1.get_text(), self.setup_pw2.get_text()
+        if not p1 or p1 != p2:
+            self.setup_err.set_text("Passwords must match and not be empty")
+            self.setup_err.set_visible(True)
+            return
+        try:
+            self.client.call("init", password=p1)
+            self.refresh_state()
+        except Exception as exc:
+            self.setup_err.set_text(str(exc))
+            self.setup_err.set_visible(True)
+
+    def on_unlock(self, *_):
+        try:
+            self.client.call("unlock", password=self.unlock_pw.get_text())
+            self.refresh_state()
+        except Exception as exc:
+            self.unlock_err.set_text(str(exc))
+            self.unlock_err.set_visible(True)
+
+    def on_lock(self, *_):
+        try:
+            self.client.call("lock")
+        except Exception:
+            pass
+        self.items = []
+        self.new_entry()
+        self.refresh_state()
+
+    def load_items(self):
+        try:
+            q = self.search_entry.get_text()
+            self.items = self.client.call("list_items", query=q).get("items") or []
+        except Exception:
+            self.refresh_state()
+            return
+
+        while True:
+            row = self.listbox.get_row_at_index(0)
+            if row is None:
+                break
+            self.listbox.remove(row)
+
+        for it in self.items:
+            row = Gtk.ListBoxRow()
+            row.item_data = it
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vb.set_margin_top(6)
+            vb.set_margin_bottom(6)
+            vb.set_margin_start(8)
+            vb.set_margin_end(8)
+            t = Gtk.Label(label=it.get("title", ""), xalign=0)
+            t.add_css_class("heading")
+            uname = it.get("username", "")
+            url_val = it.get("url", "")
+            sub = f"{uname} • {url_val}" if (uname and url_val) else (uname or url_val)
+            u = Gtk.Label(label=sub, xalign=0)
+            u.add_css_class("dim-label")
+            u.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+            vb.append(t)
+            vb.append(u)
+            row.set_child(vb)
+            self.listbox.append(row)
+
+    def load_passkeys(self):
+        while (r := self.pk_listbox.get_row_at_index(0)) is not None:
+            self.pk_listbox.remove(r)
+        try:
+            pks = self.client.call("list_passkeys").get("passkeys") or []
+        except Exception:
+            return
+        self.pk_empty_lbl.set_visible(len(pks) == 0)
+        for pk in pks:
+            row = Adw.ActionRow(
+                title=pk.get("rp_id", ""),
+                subtitle=f"{pk.get('user_name', '') or '(default)'} • uses: {pk.get('sign_count', 0)}",
+            )
+            del_b = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+            del_b.add_css_class("flat")
+            pk_id = pk["id"]
+
+            def on_del(_btn, pid=pk_id):
+                try:
+                    self.client.call("delete_passkey", id=pid)
+                    self.load_passkeys()
+                    self.set_toast("Passkey deleted")
+                except Exception as exc:
+                    self.set_toast(str(exc))
+
+            del_b.connect("clicked", on_del)
+            row.add_suffix(del_b)
+            self.pk_listbox.append(row)
+
+    def on_row_selected(self, _, row):
+        if row is None:
+            return
+        it = row.item_data
+        self.current_id = it.get("id")
+        self.ed_title.set_text(it.get("title", ""))
+        self.ed_user.set_text(it.get("username", ""))
+        self.ed_pw.set_text(it.get("password", ""))
+        self.ed_url.set_text(it.get("url", ""))
+        self.ed_totp.set_text(it.get("totp_secret", ""))
+        self.ed_notes.get_buffer().set_text(it.get("notes", ""))
+        self.update_totp_tick()
+
+    def new_entry(self):
+        self.current_id = None
+        self.ed_title.set_text("")
+        self.ed_user.set_text("")
+        self.ed_pw.set_text("")
+        self.ed_url.set_text("")
+        self.ed_totp.set_text("")
+        self.ed_notes.get_buffer().set_text("")
+        self.totp_lbl.set_text("TOTP: —")
+
+    def on_generate_pw(self, *_):
+        try:
+            pw = self.client.call("generate_password", length=20)["password"]
+            self.ed_pw.set_text(pw)
+        except Exception as exc:
+            self.set_toast(str(exc))
+
+    def on_autotype(self, *_):
+        pw = self.ed_pw.get_text()
+        if not pw:
+            return
+        try:
+            subprocess.Popen(["ydotool", "type", "--", pw])
+            self.set_toast("Auto-typed password via ydotool")
+        except Exception as exc:
+            self.set_toast(f"ydotool failed: {exc}")
+
+    def on_save_entry(self, *_):
+        buf = self.ed_notes.get_buffer()
+        notes = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        item = {
+            "id": self.current_id or "",
+            "title": self.ed_title.get_text().strip(),
+            "username": self.ed_user.get_text().strip(),
+            "password": self.ed_pw.get_text(),
+            "url": self.ed_url.get_text().strip(),
+            "totp_secret": self.ed_totp.get_text().strip(),
+            "notes": notes,
+        }
+        if not item["title"]:
+            self.set_toast("Title is required")
+            return
+        try:
+            saved = self.client.call("upsert_item", item=item)["item"]
+            self.current_id = saved["id"]
+            self.load_items()
+            self.set_toast("Entry saved")
+        except Exception as exc:
+            self.set_toast(str(exc))
+
+    def on_delete_entry(self, *_):
+        if not self.current_id:
+            return
+        try:
+            self.client.call("delete_item", id=self.current_id)
+            self.new_entry()
+            self.load_items()
+            self.set_toast("Entry deleted")
+        except Exception as exc:
+            self.set_toast(str(exc))
+
+    def update_totp_tick(self):
+        if self.stack.get_visible_child_name() != "vault":
+            return True
+        sec = self.ed_totp.get_text().strip()
+        if not sec:
+            self.totp_lbl.set_text("TOTP: —")
+            return True
+        try:
+            res = self.client.call("totp", secret=sec)["totp"]
+            self.totp_lbl.set_text(f"{res['code']} ({res['remaining']}s)")
+        except Exception:
+            self.totp_lbl.set_text("Invalid TOTP secret")
+        return True
+
+    def on_copy_totp(self, *_):
+        sec = self.ed_totp.get_text().strip()
+        if not sec:
+            return
+        try:
+            code = self.client.call("totp", secret=sec)["totp"]["code"]
+            self.clip.copy(code, "TOTP code")
+        except Exception as exc:
+            self.set_toast(str(exc))
+
+    def show_passkeys_dialog(self):
+        dlg = Adw.Window(transient_for=self.win, modal=True, title="Stored Passkeys")
+        dlg.set_default_size(520, 380)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hb = Adw.HeaderBar()
+        box.append(hb)
+
+        lb = Gtk.ListBox()
+        sw = Gtk.ScrolledWindow(vexpand=True, child=lb)
+        box.append(sw)
+
+        def reload():
+            while (r := lb.get_row_at_index(0)) is not None:
+                lb.remove(r)
+            try:
+                pks = self.client.call("list_passkeys").get("passkeys") or []
+            except Exception as exc:
+                self.set_toast(str(exc))
+                return
+            for pk in pks:
+                row = Adw.ActionRow(
+                    title=pk.get("rp_id", ""),
+                    subtitle=f"{pk.get('user_name', '')} • uses: {pk.get('sign_count', 0)}",
+                )
+                del_b = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+                del_b.add_css_class("flat")
+                pk_id = pk["id"]
+
+                def on_del(_btn, pid=pk_id):
+                    try:
+                        self.client.call("delete_passkey", id=pid)
+                        reload()
+                    except Exception as exc:
+                        self.set_toast(str(exc))
+
+                del_b.connect("clicked", on_del)
+                row.add_suffix(del_b)
+                lb.append(row)
+
+        reload()
+        dlg.set_content(box)
+        dlg.present()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="LocalVault GTK4 UI")
+    parser.add_argument("--socket", help="Path to vaultd Unix socket")
+    parser.add_argument("--uv-prompt", nargs=3, metavar=("ACTION", "RP_ID", "USER"), help="Run passkey UV prompt")
+    args, unknown = parser.parse_known_args()
+
+    client = VaultClient(args.socket)
+    if args.uv_prompt:
+        action, rp_id, user = args.uv_prompt
+        app = UVPromptApp(client, action, rp_id, user)
+        app.run([sys.argv[0]] + unknown)
+        sys.exit(0 if app.approved else 1)
+
+    app = LocalVaultApp(client)
+    sys.exit(app.run([sys.argv[0]] + unknown))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "LocalVault",
+  "version": "1.0.0",
+  "description": "Offline LocalVault password and passkey companion connected to local vaultd.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4885J3W/QZ+13aHywmstJ5TwW8HzvzO09dYo6pv7vVT1/26pkwLVCOX5CmQ7RlSW8pfClr3DHJKUigHghb5VtDUzsxLtgV4i/6XXAg7duQR2CXtb/T5Vvq7mKUSAyKwHREnJBTmnEA1P3apPzhTNIcwhcuwBe5QW+wE7/VlkDOYQQ8gOQr0C1caVWg562f4yViXR4I1gBDLqZku32mSVwtDksuly+fhSQ/8nSg59tKxFF5u3Td7vE6uNS22tVsm1pWzI5eVUu7ByLHofHFJeLH8FgZJvLxRfiWHhsjOUOLTiEPun54LujrDWSIqbV6zatZHxoWdtsMHrbLrdhylNAQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "activeTab",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "LocalVault"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}

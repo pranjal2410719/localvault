@@ -1,0 +1,20 @@
+# Vault database & secrets — never commit these
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.pem
+*.key
+.env
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/
+
+# Precompiled local binaries (distribute via GitHub Releases instead)
+vaultd
+lvault
+lvault-nm

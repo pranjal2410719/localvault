@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LocalVault
+Comment=Local Password Manager & FIDO2 Passkey Vault
+Exec=/home/dev/.local/bin/localvault-ui
+Icon=dialog-password
+Terminal=false
+Categories=Utility;Security;
+StartupNotify=true
